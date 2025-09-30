@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Electric Blue 3D Pipes Screensaver</title>
+  <style>
+    html, body { height: 100%; margin: 0; background:#02030a; overflow:hidden; }
+    canvas { display:block; }
+    #hint { position:fixed; left:12px; bottom:10px; font:12px/1.2 system-ui,Segoe UI,Roboto,Arial; color:#6aa9ff7a; letter-spacing:0.3px; user-select:none; }
+    #hint b{ color:#8ec5ff; }
+    #error { position: fixed; inset: 0; display:none; place-items:center; background: rgba(2,3,10,0.92); color:#9ed0ff; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding:24px; text-align:center; }
+    #error pre{ white-space: pre-wrap; text-align:left; max-width: 1000px; background: #071326; padding: 12px 16px; border-radius: 10px; color:#cde6ff; }
+  </style>
+</head>
+<body>
+  <div id="hint" style="display:none">Click for <b>fullscreen</b>. Press <b>P</b> to pause, <b>R</b> to reset, <b>Esc</b> to exit.</div>
+  <div id="error"><div>
+    <h3>Startup error</h3>
+    <pre id="errmsg"></pre>
+  </div></div>
+
+  <script type="module">
+  // Remove EffectComposer/UnrealBloom to avoid material.onBuild issues in sandbox.
+  // Implement bright additive halo glow that doesn't depend on postprocessing.
+  // CPU-optimized: shared materials, reduced mesh counts, instant color switching.
+  import * as THREE from 'https://unpkg.com/three@0.165.0?module';
+
+  // --- Self-tests ("tests") ---
+  console.assert(THREE && THREE.WebGLRenderer, 'THREE.WebGLRenderer missing');
+  console.assert(typeof THREE.MeshStandardMaterial === 'function', 'MeshStandardMaterial missing');
+
+  const errorPane = document.getElementById('error');
+  const errorMsg = document.getElementById('errmsg');
+  function fatal(msg, e){
+    errorPane.style.display = 'grid';
+    errorMsg.textContent = String(msg) + (e ? '\n\n' + (e.stack || e) : '');
+    console.error(msg, e);
+  }
+
+  try {
+    // --- Core setup ---
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x02030a, 0.004);
+
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(16, 14, 18);
+    camera.lookAt(0, 0, 0);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setClearColor(0x02030a, 1);
+    // Bright output
+    renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.15;
+    document.body.appendChild(renderer.domElement);
+
+    if(!renderer.getContext()) throw new Error('WebGL context unavailable.');
+
+    // Lights (minimal; emissive + additive glow dominates)
+    scene.add(new THREE.AmbientLight(0x0a1a33, 0.6));
+    const rim = new THREE.DirectionalLight(0x2a5fff, 0.5);
+    rim.position.set(1, 2, 1);
+    scene.add(rim);
+
+    // --- Parameters ---
+    const params = {
+      pipeCount: 120,    // reduced from 150 for CPU (33% less)
+      step: 1.69,         // grid step per segment
+      radius: 0.15,      // cylinder core radius
+      glowScale: 1.8,    // halo scale relative to core
+      turnChance: 0.42,  // probability of turning per step
+      maxSegments: 50,   // reduced from 69 for CPU (27% less)
+      jointTTL: 50,      // steps before a joint auto-clears if not revisited
+      bounds: 60,        // half-extent of cube (world from -b..+b)
+      speed: 9,        // segments per second
+      jointSize: 0.15,
+      jointScale: 1.35,  // visual scale multiplier for joint sphere
+      hueLerpSpeed: 1.0  // hue change speed (per second); 0 = instant
+    };
+
+    // Materials (base templates → per-pipe clones). Start neutral; per-pipe color is applied each frame.
+    const basePipeMat = new THREE.MeshStandardMaterial({
+      color: 0x0a0a0a,
+      emissive: 0x000000,
+      emissiveIntensity: 2.6,
+      metalness: 0.2,
+      roughness: 0.35
+    });
+    const baseJointMat = new THREE.MeshStandardMaterial({
+      color: 0x0a0a0a,
+      emissive: 0x000000,
+      emissiveIntensity: 2.6,
+      metalness: 0.25,
+      roughness: 0.4
+    });
+    const baseEndCapMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0x000000,
+      emissiveIntensity: 3.0,
+      metalness: 0.05,
+      roughness: 0.6
+    });
+    const baseGlowMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.22,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const baseTipGlowMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.35,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false
+    });
+    const baseJointGlowMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.32,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false
+    });
+
+    // Geometries (reused) - moderate detail for CPU efficiency
+    const cylGeo = new THREE.CylinderGeometry(params.radius, params.radius, params.step, 12, 1, true);
+    const jointGeo = new THREE.SphereGeometry(params.jointSize, 10, 8);
+    const capGeo = new THREE.SphereGeometry(params.radius * 0.95, 10, 8);
+
+    // Direction vectors (axis-aligned 90° turns like XP)
+    const DIRS = [
+      new THREE.Vector3( 1, 0, 0), new THREE.Vector3(-1, 0, 0),
+      new THREE.Vector3( 0, 1, 0), new THREE.Vector3( 0,-1, 0),
+      new THREE.Vector3( 0, 0, 1), new THREE.Vector3( 0, 0,-1),
+    ];
+
+    function pickTurn(currDir){
+      const options = DIRS.filter(d => d.dot(currDir) >= 0 ? (d.x !== currDir.x || d.y !== currDir.y || d.z !== currDir.z) : (d.dot(currDir) > -0.5));
+      return options[Math.floor(Math.random()*options.length)].clone();
+    }
+
+    // Grid key for integer vertex occupancy
+    const gridKey = (v)=>{
+      const kx = Math.round(v.x / params.step);
+      const ky = Math.round(v.y / params.step);
+      const kz = Math.round(v.z / params.step);
+      return kx+'|'+ky+'|'+kz;
+    };
+
+    // 32 evenly spaced HSL rainbow colors (S=100%, L=50%) for maximum saturation
+    const PALETTE32 = Array.from({length: 32}, (_, i) => new THREE.Color().setHSL(i/32, 1, 0.5).getHex());
+
+    // CPU optimization: Pre-create shared material sets for each palette color
+    // This avoids 600+ material instances (100 pipes × 6 mats) and per-frame updates
+    const materialSets = PALETTE32.map((colorHex) => {
+      const color = new THREE.Color(colorHex);
+      return {
+        pipe: new THREE.MeshStandardMaterial({
+          color: 0x0a0a0a, emissive: color, emissiveIntensity: 2.6,
+          metalness: 0.2, roughness: 0.35
+        }),
+        joint: new THREE.MeshStandardMaterial({
+          color: 0x0a0a0a, emissive: color, emissiveIntensity: 2.6,
+          metalness: 0.25, roughness: 0.4
+        }),
+        cap: new THREE.MeshStandardMaterial({
+          color: color, emissive: color, emissiveIntensity: 3.0,
+          metalness: 0.05, roughness: 0.6
+        }),
+        glow: new THREE.MeshBasicMaterial({
+          color: color, transparent: true, opacity: 0.22,
+          blending: THREE.AdditiveBlending, depthWrite: false
+        }),
+        tipGlow: new THREE.MeshBasicMaterial({
+          color: color, transparent: true, opacity: 0.35,
+          blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false
+        }),
+        jointGlow: new THREE.MeshBasicMaterial({
+          color: color, transparent: true, opacity: 0.32,
+          blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false
+        })
+      };
+    });
+
+    // Pipe class with additive halo and FIFO removal
+    class Pipe {
+      constructor(seed = Math.random()*9999) {
+        this.group = new THREE.Group();
+        scene.add(this.group);
+        this.segsCore = [];
+        this.segsGlow = [];
+        this.joints = []; // {mesh, born, key}
+        this.vertexCount = new Map();
+        // color palette state
+        this.paletteIndex = Math.floor(Math.random()*PALETTE32.length);
+        this.reset(seed);
+      }
+      reset(seed){
+        this.seed = seed;
+        const b = params.bounds * 0.6;
+        this.pos = new THREE.Vector3(
+          (Math.random()*2-1) * b,
+          (Math.random()*2-1) * b,
+          (Math.random()*2-1) * b,
+        ).floor();
+        this.dir = DIRS[Math.floor(Math.random()*DIRS.length)].clone();
+        this.segments = 0;
+        // wipe
+        for(const m of this.segsCore) this.group.remove(m);
+        for(const m of this.segsGlow) this.group.remove(m);
+        for(const j of this.joints){ this.group.remove(j.mesh); if(j.glow) this.group.remove(j.glow); }
+        this.segsCore.length = 0; this.segsGlow.length = 0; this.joints.length = 0;
+        this.vertexCount.clear();
+        if(this.tip){ this.group.remove(this.tip); this.tip = null; }
+        if(this.tipGlow){ this.group.remove(this.tipGlow); this.tipGlow = null; }
+        // Remove old starting cap if it exists
+        if(this.startCap){ this.group.remove(this.startCap); this.startCap = null; }
+        // init color per pipe
+        this.paletteIndex = Math.floor(Math.random()*PALETTE32.length);
+        // starting cap (tracked so we can remove it later)
+        this.startCap = new THREE.Mesh(capGeo, materialSets[this.paletteIndex].cap);
+        this.startCap.position.copy(this.pos);
+        this.group.add(this.startCap);
+        // seed occupancy at starting vertex
+        this.vertexCount.set(gridKey(this.pos), 1);
+      }
+      step(){
+        const prev = this.pos.clone();
+        const dirBefore = this.dir.clone();
+
+        // random chance to turn
+        if(Math.random() < params.turnChance){
+          let nd = pickTurn(this.dir);
+          if(nd.dot(this.dir) > 0.5 && Math.random() < 0.5) nd = pickTurn(this.dir);
+          this.dir.copy(nd);
+        }
+        let next = prev.clone().addScaledVector(this.dir, params.step);
+
+        // bounds handling (may force a turn)
+        const b = params.bounds;
+        if (Math.abs(next.x) > b || Math.abs(next.y) > b || Math.abs(next.z) > b){
+          let tries = 0; let ok = false;
+          while(tries++ < 3){
+            const nd = pickTurn(this.dir);
+            const candidate = prev.clone().addScaledVector(nd, params.step);
+            if(Math.abs(candidate.x) <= b && Math.abs(candidate.y) <= b && Math.abs(candidate.z) <= b){
+              this.dir.copy(nd); next.copy(candidate); ok = true; break;
+            }
+          }
+          if(!ok){ this.reset(); return; }
+        }
+
+        const turned = !this.dir.equals(dirBefore);
+        if(turned){
+          // cycle to the next palette color in order (instant switch for CPU efficiency)
+          this.paletteIndex = (this.paletteIndex + 1) % PALETTE32.length;
+        }
+
+        // Get current material set (shared across all pipes using this color)
+        const mats = materialSets[this.paletteIndex];
+
+        // joint at turn points - create BEFORE segment so it appears at the corner
+        if(turned && this.segments > 0){
+          const joint = new THREE.Mesh(jointGeo, mats.joint);
+          joint.position.copy(prev);
+          const sJoint = params.jointScale || 1.0; joint.scale.set(sJoint, sJoint, sJoint);
+          this.group.add(joint);
+          const jGlow = new THREE.Mesh(capGeo, mats.jointGlow);
+          const js = Math.max(1.6, params.radius * 2.6); jGlow.scale.set(js, js, js);
+          jGlow.position.copy(prev);
+          this.group.add(jGlow);
+          this.joints.push({ mesh: joint, glow: jGlow, born: this.segments, key: gridKey(prev) });
+        }
+
+        // segment core
+        const mid = prev.clone().add(next).multiplyScalar(0.5);
+        const seg = new THREE.Mesh(cylGeo, mats.pipe);
+        seg.position.copy(mid);
+        const up = new THREE.Vector3(0,1,0);
+        seg.quaternion.setFromUnitVectors(up, this.dir.clone().normalize());
+        this.group.add(seg);
+        this.segsCore.push(seg);
+
+        // halo glow as scaled duplicate with additive blending
+        const glow = new THREE.Mesh(cylGeo, mats.glow);
+        glow.position.copy(mid);
+        glow.quaternion.copy(seg.quaternion);
+        glow.scale.set(params.glowScale, 1.0, params.glowScale);
+        this.group.add(glow);
+        this.segsGlow.push(glow);
+
+        // tip + bright halo sprite
+        if(this.tip){ this.group.remove(this.tip); }
+        if(this.tipGlow){ this.group.remove(this.tipGlow); }
+        this.tip = new THREE.Mesh(capGeo, mats.cap);
+        this.tip.position.copy(next);
+        this.group.add(this.tip);
+
+        this.tipGlow = new THREE.Mesh(capGeo, mats.tipGlow);
+        this.tipGlow.position.copy(next);
+        const s = Math.max(1.8, params.radius * 2.4); // spherical glow scale
+        this.tipGlow.scale.set(s, s, s);
+        this.group.add(this.tipGlow);
+
+        this.pos.copy(next);
+        this.lastDir = this.dir.clone();
+        this.segments++;
+
+        // update occupancy at next vertex
+        const kNext = gridKey(next);
+        this.vertexCount.set(kNext, (this.vertexCount.get(kNext) || 0) + 1);
+
+        // FIFO removal to keep brightness constant and memory bounded
+        if(this.segsCore.length > params.maxSegments){ this.group.remove(this.segsCore.shift()); }
+        if(this.segsGlow.length > params.maxSegments){ this.group.remove(this.segsGlow.shift()); }
+
+        // Remove starting cap once pipe has grown beyond visible tail
+        if(this.startCap && this.segments > params.maxSegments){
+          this.group.remove(this.startCap);
+          this.startCap = null;
+        }
+
+        // Calculate the oldest segment still visible (tail position)
+        const tailSegmentAge = this.segments - params.maxSegments;
+
+        // Remove joints that are: revisited, expired, or older than visible tail
+        for(let i=0; i<this.joints.length;){
+          const j = this.joints[i];
+          const age = this.segments - j.born;
+          const revisited = (this.vertexCount.get(j.key) || 0) > 1;
+          const expired = age > params.jointTTL;
+          const pastTail = j.born <= tailSegmentAge; // joint older than oldest visible segment
+          if(revisited || expired || pastTail){
+            this.group.remove(j.mesh);
+            if(j.glow) this.group.remove(j.glow);
+            this.joints.splice(i,1);
+          } else {
+            i++;
+          }
+        }
+      }
+    }
+
+    // Create pipes
+    const pipes = Array.from({length: params.pipeCount}, () => new Pipe());
+
+    // Faint starfield (reduced for CPU)
+    const stars = new THREE.Points(
+      new THREE.BufferGeometry(),
+      new THREE.PointsMaterial({ color: 0x3b7bd6, size: 0.02, transparent:true, opacity:0.25 })
+    );
+    {
+      const N = 600, b = params.bounds*2.2; const pos = new Float32Array(N*3);
+      for(let i=0;i<N;i++){
+        pos[i*3]=(Math.random()*2-1)*b;
+        pos[i*3+1]=(Math.random()*2-1)*b;
+        pos[i*3+2]=(Math.random()*2-1)*b;
+      }
+      stars.geometry.setAttribute('position', new THREE.BufferAttribute(pos,3));
+      scene.add(stars);
+    }
+
+    // HUD toggle (always hidden in screensaver mode)
+    const hud = document.getElementById('hint');
+    let hudOn = false; // keep hidden
+
+    // Animation loop
+    let last = performance.now();
+    let frames = 0;
+    let stepAccumulator = 0; // accumulate fractional steps so speed is respected
+    let stopped = false;
+    let paused = false;
+    let rafId = 0;
+    function animate(){
+      const now = performance.now();
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+
+      if(!paused){
+        // segments-per-second stepping
+        stepAccumulator += params.speed * dt;
+        const steps = Math.floor(stepAccumulator);
+        if(steps > 0){
+          for(let s=0; s<steps; s++) pipes.forEach(p => p.step());
+          stepAccumulator -= steps;
+        }
+
+        // camera drift
+        const t = now * 0.0002;
+        camera.position.x = Math.cos(t) * 18;
+        camera.position.z = Math.sin(t*0.9) * 20;
+        camera.position.y = 12 + Math.sin(t*1.3)*2.2;
+        camera.lookAt(0,0,0);
+      }
+
+      renderer.render(scene, camera);
+      if(++frames === 60){ console.debug('Render test: 60 frames OK (halo glow)'); }
+      if(!stopped){ rafId = requestAnimationFrame(animate); }
+    }
+    animate();
+
+    // Resize
+    function onResize(){
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+    window.addEventListener('resize', onResize);
+
+    // Exit demo helper (Esc)
+    function exitDemo(){
+      if(stopped) return;
+      stopped = true;
+      try{ if(rafId){ cancelAnimationFrame(rafId); rafId = 0; } }catch(_){ }
+      try{ if(document.fullscreenElement){ document.exitFullscreen().catch(()=>{}); } }catch(_){ }
+      try{ window.removeEventListener('resize', onResize); }catch(_){ }
+      try{ window.removeEventListener('click', onClickFullscreen); }catch(_){ }
+      try{ window.removeEventListener('keydown', onKeydown); }catch(_){ }
+      try{ renderer.dispose(); }catch(_){ }
+      try{ if(renderer.domElement){ renderer.domElement.style.display = 'none'; } }catch(_){ }
+      hud.style.display = 'none';
+    }
+
+    // Reset all pipes
+    function resetAllPipes(){
+      pipes.forEach(p => p.reset(Math.random()*9999));
+      stepAccumulator = 0;
+      console.log('All pipes reset');
+    }
+
+    // Toggle pause
+    function togglePause(){
+      paused = !paused;
+      console.log(paused ? 'Paused' : 'Playing');
+    }
+
+    // Detect if running in screensaver mode (WebView2 controlled by C#)
+    const isScreensaver = !!(window.chrome?.webview);
+    
+    // Fullscreen on click / HUD toggle / Esc exit / R reset / P pause
+    function onClickFullscreen(){
+      if(!isScreensaver && !document.fullscreenElement){ 
+        document.documentElement.requestFullscreen().catch(()=>{}); 
+      }
+    }
+    function onKeydown(e){
+      const key = (e.key || '').toLowerCase();
+      
+      // In screensaver mode: only handle P and R, let C# handle exit
+      if(isScreensaver){
+        if(key === 'r'){
+          e.preventDefault();
+          resetAllPipes();
+        } else if(key === 'p'){
+          e.preventDefault();
+          togglePause();
+        }
+        // DON'T preventDefault on other keys - let C# screensaver handle exit
+        return;
+      }
+      
+      // Standalone mode: handle all keys including Esc
+      if(e.key === 'Escape' || key === 'escape'){
+        e.preventDefault();
+        exitDemo();
+      } else if(key === 'r'){
+        e.preventDefault();
+        resetAllPipes();
+      } else if(key === 'p'){
+        e.preventDefault();
+        togglePause();
+      }
+    }
+    
+    // Only add click handler in standalone mode
+    if(!isScreensaver){
+      window.addEventListener('click', onClickFullscreen);
+    }
+    window.addEventListener('keydown', onKeydown);
+  } catch (e) {
+    fatal('Initialization failed', e);
+  }
+  </script>
+</body>
+</html>
+
